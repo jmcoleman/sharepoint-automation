@@ -8,6 +8,9 @@ All notable changes to this project are documented here.
 
 ### Added
 - `README.md` — documents project structure, flow directory files, and quick-start guide
+- `docs/Guide_PowerAutomate_Build_SharePoint_Automation.md` — operator-facing step-by-step guide to building the Power Automate flow, including connection setup, all 25 actions across three phases, test checklists, row outcomes reference, and troubleshooting
+- `CLAUDE.md` — project operating instructions for Claude Code sessions
+- `Instructions_Delivery_SharePoint_Automation.md` — operator delivery package listing the four deliverable files and recommended setup order
 
 ---
 

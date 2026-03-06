@@ -13,6 +13,7 @@ This is the operating guide for Claude when working on any artifact in this proj
 | `flow/flow-definition.json` | Version-controlled human-readable flow logic specification | Current |
 | `flow/flow-notes.md` | Setup, build steps, environment config, known limitations, operational notes | Current |
 | `template/Template_SharePoint_Automation.xlsx` | **Deliverable** — Excel template operators use to submit updates | Current |
+| `docs/Guide_PowerAutomate_Build_SharePoint_Automation.md` | **Operator deliverable** — step-by-step guide to building the Power Automate flow | Current |
 | `docs/Guide_Sandbox_Setup_Sharepoint_Automation.pdf` | Operator sandbox setup guide | Current |
 | `assets/Deck_SharePoint_Automation_v15.pptx` | Stakeholder presentation — editable source | Current |
 | `assets/Deck_SharePoint_Automation_v15.pdf` | Stakeholder presentation — read-only export | Current |

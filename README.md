@@ -12,6 +12,7 @@ sharepoint-automation/
 ├── docs/
 │   ├── PRD_SharePoint_Automation_v2.md
 │   ├── Build_SharePoint_Automation_v2.md
+│   ├── Guide_PowerAutomate_Build_SharePoint_Automation.md
 │   └── Guide_Sandbox_Setup_Sharepoint_Automation.pdf
 ├── assets/
 │   ├── Deck_SharePoint_Automation_v15.pdf
@@ -40,7 +41,7 @@ Companion document to `flow-definition.json`. Contains everything that cannot li
 
 ## Quick Start
 
-1. Review the requirements in `docs/PRD_SharePoint_Automation_v2.md`
-2. Follow the build guide in `docs/Build_SharePoint_Automation_v2.md`
-3. Use `flow/flow-notes.md` alongside `flow/flow-definition.json` to construct the flow in Power Automate
-4. Use `template/Template_SharePoint_Automation.xlsx` as the Excel input file (must be hosted on OneDrive or SharePoint — not a local drive)
+1. Complete `docs/Guide_Sandbox_Setup_Sharepoint_Automation.pdf` to set up your SharePoint test environment
+2. Follow `docs/Guide_PowerAutomate_Build_SharePoint_Automation.md` to build the Power Automate flow
+3. Use `template/Template_SharePoint_Automation.xlsx` as the Excel input file (must be hosted on OneDrive or SharePoint — not a local drive)
+4. For detailed requirements and internal build reference, see `docs/PRD_SharePoint_Automation_v2.md` and `docs/Build_SharePoint_Automation_v2.md`

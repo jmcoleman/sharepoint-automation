@@ -186,4 +186,5 @@ Power Automate's Excel Online (Business) connector cannot read files on a local 
 | `docs/Build_SharePoint_Automation_v2.md` | Exact flow build steps — source of truth |
 | `template/Template_SharePoint_Automation.xlsx` | Excel template with Config, Updates, Log, and Instructions sheets |
 | `docs/Guide_Sandbox_Setup_Sharepoint_Automation.pdf` | Step-by-step sandbox environment setup |
+| `docs/Guide_PowerAutomate_Build_SharePoint_Automation.md` | Operator-facing step-by-step guide to building the Power Automate flow |
 | `flow/flow-definition.json` | Machine-readable flow logic specification (this file's companion) |

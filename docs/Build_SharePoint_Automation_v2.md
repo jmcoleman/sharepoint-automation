@@ -357,7 +357,8 @@ Status = CompletedWithErrors if ErrorCount > 0 OR SkippedCount > 0, else Complet
 
 ## 7) Deliverables
 
-- **This markdown document** — flow build reference
+- **This markdown document** — internal flow build reference
+- **`docs/Guide_PowerAutomate_Build_SharePoint_Automation.md`** — operator-facing step-by-step guide to building the Power Automate flow
 - **Excel template** with:
   - `Config` sheet + `ConfigTable` (all config keys pre-populated; section labels in col A outside the table)
   - `Updates` sheet + `UpdatesTable` (sample rows with field columns matching example `AllowedUpdateFields`)
