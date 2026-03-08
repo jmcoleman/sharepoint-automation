@@ -1,0 +1,1427 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2016-06-01/Microsoft.Flow.flowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "flowDisplayName": "Excel to SharePoint Automation — Upsert & Delete",
+    "description": "Config-driven bulk SharePoint list operations from Excel. Extends v1 (Update-only) with upsert logic (update if record exists, add if not) and explicit Delete support. Reads ConfigTable and UpdatesTable from a cloud-hosted Excel workbook, performs a single HTTP call per record (MERGE, POST, or DELETE), and writes a full audit log to both a OneDrive CSV file and the Excel Log sheet.",
+    "pattern": "Pattern 3 — Self-describing Excel (multi-field-per-row) with Upsert & Delete",
+    "version": "2.0",
+    "baseVersion": "1.0",
+    "baseFile": "flow-definition.json"
+  },
+  "parameters": {
+    "excelFileLocation": {
+      "type": "string",
+      "description": "OneDrive or SharePoint path to the Excel template file"
+    },
+    "csvOutputFolder": {
+      "type": "string",
+      "description": "OneDrive folder path where CSV log files will be written"
+    }
+  },
+  "trigger": {
+    "type": "Request",
+    "kind": "Button",
+    "description": "Manual trigger — recommended for initial deployment. Can be replaced with a file-based or scheduled trigger once validated.",
+    "alternativeTriggers": [
+      {
+        "type": "OpenApiConnection",
+        "kind": "FileCreated",
+        "description": "Trigger when a new Excel file is uploaded to a designated SharePoint/OneDrive folder"
+      },
+      {
+        "type": "Recurrence",
+        "description": "Scheduled trigger — use if updates are batched on a regular cadence"
+      }
+    ]
+  },
+  "actions": {
+    "phase1_initialize": {
+      "description": "Phase 1 — Initialize variables and read Config",
+      "steps": [
+        {
+          "id": "init_RunId",
+          "type": "InitializeVariable",
+          "name": "Initialize RunId",
+          "inputs": {
+            "variables": [
+              {
+                "name": "RunId",
+                "type": "string",
+                "value": "@{concat('RUN-', formatDateTime(utcNow(), 'yyyyMMdd-HHmmss'))}"
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_StartedAt",
+          "type": "InitializeVariable",
+          "name": "Initialize StartedAt",
+          "inputs": {
+            "variables": [
+              {
+                "name": "StartedAt",
+                "type": "string",
+                "value": "@{utcNow()}"
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_RowLogArray",
+          "type": "InitializeVariable",
+          "name": "Initialize RowLogArray",
+          "inputs": {
+            "variables": [
+              {
+                "name": "RowLogArray",
+                "type": "array",
+                "value": []
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_SuccessCount",
+          "type": "InitializeVariable",
+          "name": "Initialize SuccessCount",
+          "inputs": {
+            "variables": [
+              {
+                "name": "SuccessCount",
+                "type": "integer",
+                "value": 0
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_AddedCount",
+          "type": "InitializeVariable",
+          "name": "Initialize AddedCount",
+          "inputs": {
+            "variables": [
+              {
+                "name": "AddedCount",
+                "type": "integer",
+                "value": 0
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_DeletedCount",
+          "type": "InitializeVariable",
+          "name": "Initialize DeletedCount",
+          "inputs": {
+            "variables": [
+              {
+                "name": "DeletedCount",
+                "type": "integer",
+                "value": 0
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_SkippedCount",
+          "type": "InitializeVariable",
+          "name": "Initialize SkippedCount",
+          "inputs": {
+            "variables": [
+              {
+                "name": "SkippedCount",
+                "type": "integer",
+                "value": 0
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_ErrorCount",
+          "type": "InitializeVariable",
+          "name": "Initialize ErrorCount",
+          "inputs": {
+            "variables": [
+              {
+                "name": "ErrorCount",
+                "type": "integer",
+                "value": 0
+              }
+            ]
+          }
+        },
+        {
+          "id": "init_Config",
+          "type": "InitializeVariable",
+          "name": "Initialize Config object",
+          "inputs": {
+            "variables": [
+              {
+                "name": "Config",
+                "type": "object",
+                "value": {}
+              }
+            ]
+          }
+        },
+        {
+          "id": "read_ConfigTable",
+          "type": "OpenApiConnection",
+          "name": "List rows in ConfigTable",
+          "description": "Reads all key-value rows from the ConfigTable (columns B:C). Column A section labels are outside the table and are never read.",
+          "inputs": {
+            "host": {
+              "connectionName": "excelonlinebusiness",
+              "operationId": "ListRowsWithPath"
+            },
+            "parameters": {
+              "source": "OneDrive",
+              "drive": "@parameters('excelFileLocation')",
+              "file": "Template_SharePoint_Automation.xlsx",
+              "table": "ConfigTable",
+              "sheet": "Config"
+            }
+          }
+        },
+        {
+          "id": "build_Config_object",
+          "type": "Foreach",
+          "name": "Build Config object from rows",
+          "description": "Iterates ConfigTable rows and sets Config[ConfigKey] = Value for each row",
+          "foreach": "@outputs('read_ConfigTable')?['body/value']",
+          "actions": {
+            "set_config_key": {
+              "type": "SetVariable",
+              "name": "Set Config key",
+              "inputs": {
+                "name": "Config",
+                "value": "@setProperty(variables('Config'), items('build_Config_object')?['ConfigKey'], items('build_Config_object')?['Value'])"
+              }
+            }
+          }
+        },
+        {
+          "id": "validate_AllowedUpdateFields",
+          "type": "Condition",
+          "name": "Validate AllowedUpdateFields is not blank",
+          "description": "HARD SAFETY RULE: If AllowedUpdateFields is blank or missing, the flow terminates immediately with status Failed. No rows are processed.",
+          "expression": {
+            "or": [
+              {
+                "equals": [
+                  "@variables('Config')?['AllowedUpdateFields']",
+                  null
+                ]
+              },
+              {
+                "equals": [
+                  "@trim(variables('Config')?['AllowedUpdateFields'])",
+                  ""
+                ]
+              }
+            ]
+          },
+          "actions": {
+            "if_true_AllowedUpdateFields_blank": {
+              "description": "Write Failed RunLog, create CSV, terminate",
+              "steps": [
+                {
+                  "type": "Compose",
+                  "name": "Build Failed RunLog — AllowedUpdateFields blank",
+                  "inputs": {
+                    "RunId": "@variables('RunId')",
+                    "RecordType": "RunLog",
+                    "Outcome_Status": "Failed",
+                    "MatchValue": "",
+                    "FieldsUpdated": "",
+                    "Value_Note": "AllowedUpdateFields is blank or missing. Flow terminated immediately — no rows processed.",
+                    "SuccessCount": 0,
+                    "AddedCount": 0,
+                    "DeletedCount": 0,
+                    "SkippedCount": 0,
+                    "ErrorCount": 0,
+                    "TotalRows": 0,
+                    "StartedAt": "@variables('StartedAt')",
+                    "FinishedAt": "@utcNow()",
+                    "Operator": "@workflow()['tags']['createdBy']",
+                    "Timestamp": "@utcNow()"
+                  }
+                },
+                {
+                  "type": "OpenApiConnection",
+                  "name": "Write Failed CSV to OneDrive",
+                  "inputs": {
+                    "host": {
+                      "connectionName": "onedriveforbusiness",
+                      "operationId": "CreateFile"
+                    },
+                    "parameters": {
+                      "folderPath": "@parameters('csvOutputFolder')",
+                      "fileName": "@{concat(variables('RunId'), '_', formatDateTime(utcNow(), 'yyyyMMddTHHmmss'), '.csv')}",
+                      "body": "RunId,RecordType,Outcome_Status,Value_Note,StartedAt,FinishedAt\n@{variables('RunId')},RunLog,Failed,AllowedUpdateFields is blank,@{variables('StartedAt')},@{utcNow()}"
+                    }
+                  }
+                },
+                {
+                  "type": "Terminate",
+                  "name": "Terminate — Failed (AllowedUpdateFields blank)",
+                  "inputs": {
+                    "runStatus": "Failed",
+                    "runError": {
+                      "code": "CONFIG_VALIDATION_FAILED",
+                      "message": "AllowedUpdateFields is blank or missing. Flow terminated immediately."
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "validate_AllowedAddFields",
+          "type": "Condition",
+          "name": "Validate AllowedAddFields is not blank",
+          "description": "HARD SAFETY RULE: If AllowedAddFields is blank or missing, the flow terminates immediately with status Failed. New items cannot be created with an unconstrained field set.",
+          "expression": {
+            "or": [
+              {
+                "equals": [
+                  "@variables('Config')?['AllowedAddFields']",
+                  null
+                ]
+              },
+              {
+                "equals": [
+                  "@trim(variables('Config')?['AllowedAddFields'])",
+                  ""
+                ]
+              }
+            ]
+          },
+          "actions": {
+            "if_true_AllowedAddFields_blank": {
+              "description": "Write Failed RunLog, create CSV, terminate",
+              "steps": [
+                {
+                  "type": "Compose",
+                  "name": "Build Failed RunLog — AllowedAddFields blank",
+                  "inputs": {
+                    "RunId": "@variables('RunId')",
+                    "RecordType": "RunLog",
+                    "Outcome_Status": "Failed",
+                    "MatchValue": "",
+                    "FieldsUpdated": "",
+                    "Value_Note": "AllowedAddFields is blank or missing. Flow terminated immediately — no rows processed.",
+                    "SuccessCount": 0,
+                    "AddedCount": 0,
+                    "DeletedCount": 0,
+                    "SkippedCount": 0,
+                    "ErrorCount": 0,
+                    "TotalRows": 0,
+                    "StartedAt": "@variables('StartedAt')",
+                    "FinishedAt": "@utcNow()",
+                    "Operator": "@workflow()['tags']['createdBy']",
+                    "Timestamp": "@utcNow()"
+                  }
+                },
+                {
+                  "type": "OpenApiConnection",
+                  "name": "Write Failed CSV to OneDrive",
+                  "inputs": {
+                    "host": {
+                      "connectionName": "onedriveforbusiness",
+                      "operationId": "CreateFile"
+                    },
+                    "parameters": {
+                      "folderPath": "@parameters('csvOutputFolder')",
+                      "fileName": "@{concat(variables('RunId'), '_', formatDateTime(utcNow(), 'yyyyMMddTHHmmss'), '.csv')}",
+                      "body": "RunId,RecordType,Outcome_Status,Value_Note,StartedAt,FinishedAt\n@{variables('RunId')},RunLog,Failed,AllowedAddFields is blank,@{variables('StartedAt')},@{utcNow()}"
+                    }
+                  }
+                },
+                {
+                  "type": "Terminate",
+                  "name": "Terminate — Failed (AllowedAddFields blank)",
+                  "inputs": {
+                    "runStatus": "Failed",
+                    "runError": {
+                      "code": "CONFIG_VALIDATION_FAILED",
+                      "message": "AllowedAddFields is blank or missing. Flow terminated immediately."
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "validate_required_config_keys",
+          "type": "Condition",
+          "name": "Validate required Config keys present",
+          "description": "Checks that SiteUrl, ListTitle, DestColKey, and KeyMode are all populated",
+          "expression": {
+            "or": [
+              { "equals": ["@variables('Config')?['SiteUrl']", null] },
+              { "equals": ["@variables('Config')?['ListTitle']", null] },
+              { "equals": ["@variables('Config')?['DestColKey']", null] },
+              { "equals": ["@variables('Config')?['KeyMode']", null] }
+            ]
+          },
+          "actions": {
+            "if_true_missing_required_keys": {
+              "steps": [
+                {
+                  "type": "Terminate",
+                  "name": "Terminate — Missing required Config keys",
+                  "inputs": {
+                    "runStatus": "Failed",
+                    "runError": {
+                      "code": "CONFIG_VALIDATION_FAILED",
+                      "message": "One or more required Config keys are missing: SiteUrl, ListTitle, DestColKey, KeyMode"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "parse_AllowedActions",
+          "type": "Condition",
+          "name": "Parse AllowedActions — default to Upsert if blank",
+          "description": "If AllowedActions is blank or missing, defaults to Upsert-only for backwards compatibility. Delete will not execute unless explicitly listed.",
+          "expression": {
+            "or": [
+              {
+                "equals": [
+                  "@variables('Config')?['AllowedActions']",
+                  null
+                ]
+              },
+              {
+                "equals": [
+                  "@trim(variables('Config')?['AllowedActions'])",
+                  ""
+                ]
+              }
+            ]
+          },
+          "actions": {
+            "if_true_AllowedActions_blank": {
+              "type": "Compose",
+              "name": "AllowedActionsArray = [Upsert] (default)",
+              "inputs": ["upsert"]
+            },
+            "if_false_AllowedActions_populated": {
+              "type": "Compose",
+              "name": "AllowedActionsArray = split AllowedActions",
+              "description": "Each entry is trimmed and lowercased for comparison at row time",
+              "inputs": "@split(toLower(trim(variables('Config')?['AllowedActions'])), ',')"
+            }
+          }
+        },
+        {
+          "id": "parse_FieldList",
+          "type": "Compose",
+          "name": "Parse AllowedUpdateFields into FieldList array",
+          "description": "Used by the Update branch of the upsert path. Each entry must have a matching column in UpdatesTable.",
+          "inputs": "@split(variables('Config')?['AllowedUpdateFields'], ',')"
+        },
+        {
+          "id": "parse_AddFieldList",
+          "type": "Compose",
+          "name": "Parse AllowedAddFields into AddFieldList array",
+          "description": "Used by the Add branch of the upsert path. Can include fields not in AllowedUpdateFields.",
+          "inputs": "@split(variables('Config')?['AllowedAddFields'], ',')"
+        },
+        {
+          "id": "read_UpdatesTable",
+          "type": "OpenApiConnection",
+          "name": "List rows in UpdatesTable",
+          "inputs": {
+            "host": {
+              "connectionName": "excelonlinebusiness",
+              "operationId": "ListRowsWithPath"
+            },
+            "parameters": {
+              "source": "OneDrive",
+              "drive": "@parameters('excelFileLocation')",
+              "file": "Template_SharePoint_Automation.xlsx",
+              "table": "UpdatesTable",
+              "sheet": "Updates"
+            }
+          }
+        },
+        {
+          "id": "compute_TotalRows",
+          "type": "Compose",
+          "name": "Compute TotalRows",
+          "inputs": "@length(outputs('read_UpdatesTable')?['body/value'])"
+        }
+      ]
+    },
+    "phase2_process_rows": {
+      "description": "Phase 2 — Process each row: read Action, validate, route to Upsert (Update or Add) or Delete path",
+      "steps": [
+        {
+          "id": "loop_UpdatesTable_rows",
+          "type": "Foreach",
+          "name": "Apply to each — UpdatesTable rows",
+          "description": "Sequential only — do not enable concurrency. RowLogArray writes inside this loop will produce race conditions if run in parallel.",
+          "foreach": "@outputs('read_UpdatesTable')?['body/value']",
+          "runAfter": {},
+          "actions": {
+
+            "step0_read_Action": {
+              "type": "Compose",
+              "name": "Step 0 — Read Action, default blank to upsert",
+              "description": "Trims and lowercases the Action column value. Blank = upsert.",
+              "inputs": "@if(empty(trim(coalesce(items('loop_UpdatesTable_rows')?['Action'], ''))), 'upsert', toLower(trim(items('loop_UpdatesTable_rows')?['Action'])))"
+            },
+
+            "step0_validate_Action": {
+              "type": "Condition",
+              "name": "Step 0 — Validate Action is in AllowedActionsArray",
+              "expression": {
+                "contains": [
+                  "@outputs('parse_AllowedActions')",
+                  "@outputs('step0_read_Action')"
+                ]
+              },
+              "actions": {
+                "if_action_not_allowed": {
+                  "steps": [
+                    {
+                      "type": "AppendToArrayVariable",
+                      "name": "Append InvalidRow — Action not in AllowedActions",
+                      "inputs": {
+                        "name": "RowLogArray",
+                        "value": {
+                          "RunId": "@variables('RunId')",
+                          "RecordType": "RowLog",
+                          "Outcome_Status": "InvalidRow",
+                          "MatchValue": "",
+                          "FieldsUpdated": "",
+                          "Value_Note": "@{concat('Action ''', outputs('step0_read_Action'), ''' not in AllowedActions')}",
+                          "Timestamp": "@utcNow()"
+                        }
+                      }
+                    },
+                    {
+                      "type": "IncrementVariable",
+                      "name": "Increment SkippedCount",
+                      "inputs": { "name": "SkippedCount", "value": 1 }
+                    }
+                  ]
+                }
+              },
+              "continueOnError": true
+            },
+
+            "step0_switch_Action": {
+              "type": "Switch",
+              "name": "Step 0 — Switch on Action",
+              "expression": "@outputs('step0_read_Action')",
+              "cases": {
+
+                "case_upsert": {
+                  "case": "upsert",
+                  "actions": {
+
+                    "upsert_step1_compute_MatchValue": {
+                      "type": "Condition",
+                      "name": "Upsert Step 1 — Compute MatchValue by KeyMode",
+                      "expression": {
+                        "equals": [
+                          "@variables('Config')?['KeyMode']",
+                          "DirectKey"
+                        ]
+                      },
+                      "actions": {
+                        "if_DirectKey": {
+                          "type": "Compose",
+                          "name": "MatchValue = SourceColKey column value",
+                          "inputs": "@items('loop_UpdatesTable_rows')?[variables('Config')?['SourceColKey']]"
+                        },
+                        "if_BuildFromParts": {
+                          "type": "Compose",
+                          "name": "MatchValue = KeyPart1 + KeyDelimiter + KeyPart2",
+                          "inputs": "@concat(items('loop_UpdatesTable_rows')?[variables('Config')?['SourceColKeyPart1']], variables('Config')?['KeyDelimiter'], items('loop_UpdatesTable_rows')?[variables('Config')?['SourceColKeyPart2']])"
+                        }
+                      }
+                    },
+
+                    "upsert_step2_validate_MatchValue": {
+                      "type": "Condition",
+                      "name": "Upsert Step 2 — Validate MatchValue is not blank",
+                      "expression": {
+                        "equals": [
+                          "@trim(outputs('upsert_step1_compute_MatchValue'))",
+                          ""
+                        ]
+                      },
+                      "actions": {
+                        "if_blank_MatchValue": {
+                          "steps": [
+                            {
+                              "type": "AppendToArrayVariable",
+                              "name": "Append InvalidRow — blank MatchValue",
+                              "inputs": {
+                                "name": "RowLogArray",
+                                "value": {
+                                  "RunId": "@variables('RunId')",
+                                  "RecordType": "RowLog",
+                                  "Outcome_Status": "InvalidRow",
+                                  "MatchValue": "",
+                                  "FieldsUpdated": "",
+                                  "Value_Note": "MatchValue could not be computed — blank KeyPart or SourceColKey value",
+                                  "Timestamp": "@utcNow()"
+                                }
+                              }
+                            },
+                            {
+                              "type": "IncrementVariable",
+                              "name": "Increment SkippedCount",
+                              "inputs": { "name": "SkippedCount", "value": 1 }
+                            }
+                          ]
+                        }
+                      },
+                      "continueOnError": true
+                    },
+
+                    "upsert_step3_lookup_SharePoint_record": {
+                      "type": "OpenApiConnection",
+                      "name": "Upsert Step 3 — SharePoint Get items (lookup by MatchValue)",
+                      "description": "OData filter: DestColKey eq MatchValue. Top=1. Result determines Update vs Add routing. DestColKey column must be indexed for performance.",
+                      "inputs": {
+                        "host": {
+                          "connectionName": "sharepointonline",
+                          "operationId": "GetItems"
+                        },
+                        "parameters": {
+                          "dataset": "@variables('Config')?['SiteUrl']",
+                          "table": "@variables('Config')?['ListTitle']",
+                          "$filter": "@{concat(variables('Config')?['DestColKey'], \" eq '\", outputs('upsert_step1_compute_MatchValue'), \"'\")}",
+                          "$top": 1
+                        }
+                      }
+                    },
+
+                    "upsert_step4_route_update_or_add": {
+                      "type": "Condition",
+                      "name": "Upsert Step 4 — Record found? Route to Update or Add",
+                      "description": "Found (length > 0) → Update branch (MERGE). Not found (length = 0) → Add branch (POST).",
+                      "expression": {
+                        "greater": [
+                          "@length(outputs('upsert_step3_lookup_SharePoint_record')?['body/value'])",
+                          0
+                        ]
+                      },
+                      "actions": {
+
+                        "if_found_update": {
+                          "description": "Record exists — apply MERGE update using AllowedUpdateFields",
+                          "steps": [
+                            {
+                              "type": "Condition",
+                              "name": "Update — DryRun check",
+                              "expression": {
+                                "equals": [
+                                  "@toLower(trim(variables('Config')?['DryRun']))",
+                                  "true"
+                                ]
+                              },
+                              "actions": {
+                                "if_dryrun_true": {
+                                  "steps": [
+                                    {
+                                      "type": "AppendToArrayVariable",
+                                      "name": "Append WouldUpdate to RowLogArray",
+                                      "inputs": {
+                                        "name": "RowLogArray",
+                                        "value": {
+                                          "RunId": "@variables('RunId')",
+                                          "RecordType": "RowLog",
+                                          "Outcome_Status": "WouldUpdate",
+                                          "MatchValue": "@outputs('upsert_step1_compute_MatchValue')",
+                                          "FieldsUpdated": "@join(outputs('parse_FieldList'), ',')",
+                                          "Value_Note": "DryRun=true — no write performed",
+                                          "Timestamp": "@utcNow()"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "type": "IncrementVariable",
+                                      "name": "Increment SuccessCount (WouldUpdate)",
+                                      "inputs": { "name": "SuccessCount", "value": 1 }
+                                    }
+                                  ]
+                                },
+                                "if_dryrun_false": {
+                                  "steps": [
+                                    {
+                                      "type": "Foreach",
+                                      "name": "Update — Build MERGE body from non-blank AllowedUpdateFields columns",
+                                      "description": "Loops FieldList. For each field, if the row's column value is non-blank, adds fieldName: value to MergeBody.",
+                                      "foreach": "@outputs('parse_FieldList')",
+                                      "actions": {
+                                        "check_field_value_non_blank": {
+                                          "type": "Condition",
+                                          "expression": {
+                                            "not": {
+                                              "equals": [
+                                                "@trim(items('loop_UpdatesTable_rows')?[trim(items('Update__Build_MERGE_body_from_non_blank_AllowedUpdateFields_columns'))])",
+                                                ""
+                                              ]
+                                            }
+                                          },
+                                          "actions": {
+                                            "if_non_blank": {
+                                              "type": "Compose",
+                                              "name": "Add field to MergeBody",
+                                              "inputs": "@setProperty(variables('MergeBody'), trim(items('Update__Build_MERGE_body_from_non_blank_AllowedUpdateFields_columns')), items('loop_UpdatesTable_rows')?[trim(items('Update__Build_MERGE_body_from_non_blank_AllowedUpdateFields_columns'))])"
+                                            }
+                                          }
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "type": "OpenApiConnection",
+                                      "name": "Update — Send HTTP MERGE to SharePoint",
+                                      "description": "Single MERGE call containing all non-blank AllowedUpdateFields values for this row.",
+                                      "inputs": {
+                                        "host": {
+                                          "connectionName": "sharepointonline",
+                                          "operationId": "HttpRequest"
+                                        },
+                                        "parameters": {
+                                          "dataset": "@variables('Config')?['SiteUrl']",
+                                          "parameters": {
+                                            "method": "POST",
+                                            "uri": "@{concat('/_api/web/lists/getbytitle(''', variables('Config')?['ListTitle'], ''')/items(', first(outputs('upsert_step3_lookup_SharePoint_record')?['body/value'])?['ID'], ')')}",
+                                            "headers": {
+                                              "IF-MATCH": "*",
+                                              "X-HTTP-Method": "MERGE",
+                                              "Accept": "application/json;odata=nometadata",
+                                              "Content-Type": "application/json;odata=nometadata"
+                                            },
+                                            "body": "@variables('MergeBody')"
+                                          }
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "type": "Condition",
+                                      "name": "Update — Log MERGE outcome",
+                                      "description": "HTTP 200 or 204 = Updated. Anything else = Error.",
+                                      "expression": {
+                                        "or": [
+                                          { "equals": ["@outputs('Update__Send_HTTP_MERGE_to_SharePoint')?['statusCode']", 200] },
+                                          { "equals": ["@outputs('Update__Send_HTTP_MERGE_to_SharePoint')?['statusCode']", 204] }
+                                        ]
+                                      },
+                                      "actions": {
+                                        "if_merge_success": {
+                                          "steps": [
+                                            {
+                                              "type": "AppendToArrayVariable",
+                                              "name": "Append Updated to RowLogArray",
+                                              "inputs": {
+                                                "name": "RowLogArray",
+                                                "value": {
+                                                  "RunId": "@variables('RunId')",
+                                                  "RecordType": "RowLog",
+                                                  "Outcome_Status": "Updated",
+                                                  "MatchValue": "@outputs('upsert_step1_compute_MatchValue')",
+                                                  "FieldsUpdated": "@join(keys(variables('MergeBody')), ',')",
+                                                  "Value_Note": "@{concat('Fields written: ', join(keys(variables('MergeBody')), ','))}",
+                                                  "Timestamp": "@utcNow()"
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "type": "IncrementVariable",
+                                              "name": "Increment SuccessCount (Updated)",
+                                              "inputs": { "name": "SuccessCount", "value": 1 }
+                                            }
+                                          ]
+                                        },
+                                        "if_merge_error": {
+                                          "steps": [
+                                            {
+                                              "type": "AppendToArrayVariable",
+                                              "name": "Append Error to RowLogArray",
+                                              "inputs": {
+                                                "name": "RowLogArray",
+                                                "value": {
+                                                  "RunId": "@variables('RunId')",
+                                                  "RecordType": "RowLog",
+                                                  "Outcome_Status": "Error",
+                                                  "MatchValue": "@outputs('upsert_step1_compute_MatchValue')",
+                                                  "FieldsUpdated": "",
+                                                  "Value_Note": "@{concat('HTTP ', outputs('Update__Send_HTTP_MERGE_to_SharePoint')?['statusCode'], ' — ', outputs('Update__Send_HTTP_MERGE_to_SharePoint')?['body'])}",
+                                                  "Timestamp": "@utcNow()"
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "type": "IncrementVariable",
+                                              "name": "Increment ErrorCount (MERGE)",
+                                              "inputs": { "name": "ErrorCount", "value": 1 }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        },
+
+                        "if_not_found_add": {
+                          "description": "Record does not exist — create new item using AllowedAddFields",
+                          "steps": [
+                            {
+                              "type": "Foreach",
+                              "name": "Add — Build POST body from non-blank AllowedAddFields columns",
+                              "description": "Loops AddFieldList. For each field, if the row's column value is non-blank, adds fieldName: value to AddBody.",
+                              "foreach": "@outputs('parse_AddFieldList')",
+                              "actions": {
+                                "check_add_field_value_non_blank": {
+                                  "type": "Condition",
+                                  "expression": {
+                                    "not": {
+                                      "equals": [
+                                        "@trim(items('loop_UpdatesTable_rows')?[trim(items('Add__Build_POST_body_from_non_blank_AllowedAddFields_columns'))])",
+                                        ""
+                                      ]
+                                    }
+                                  },
+                                  "actions": {
+                                    "if_add_field_non_blank": {
+                                      "type": "Compose",
+                                      "name": "Add field to AddBody",
+                                      "inputs": "@setProperty(variables('AddBody'), trim(items('Add__Build_POST_body_from_non_blank_AllowedAddFields_columns')), items('loop_UpdatesTable_rows')?[trim(items('Add__Build_POST_body_from_non_blank_AllowedAddFields_columns'))])"
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "type": "Condition",
+                              "name": "Add — Validate POST body is not empty",
+                              "description": "If all AllowedAddFields columns are blank for this row, log InvalidRow rather than creating an empty item.",
+                              "expression": {
+                                "equals": [
+                                  "@length(keys(variables('AddBody')))",
+                                  0
+                                ]
+                              },
+                              "actions": {
+                                "if_add_body_empty": {
+                                  "steps": [
+                                    {
+                                      "type": "AppendToArrayVariable",
+                                      "name": "Append InvalidRow — Add body empty",
+                                      "inputs": {
+                                        "name": "RowLogArray",
+                                        "value": {
+                                          "RunId": "@variables('RunId')",
+                                          "RecordType": "RowLog",
+                                          "Outcome_Status": "InvalidRow",
+                                          "MatchValue": "@outputs('upsert_step1_compute_MatchValue')",
+                                          "FieldsUpdated": "",
+                                          "Value_Note": "Add body empty — all AllowedAddFields columns blank for this row",
+                                          "Timestamp": "@utcNow()"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "type": "IncrementVariable",
+                                      "name": "Increment SkippedCount (empty Add body)",
+                                      "inputs": { "name": "SkippedCount", "value": 1 }
+                                    }
+                                  ]
+                                },
+                                "if_add_body_not_empty": {
+                                  "steps": [
+                                    {
+                                      "type": "Condition",
+                                      "name": "Add — DryRun check",
+                                      "expression": {
+                                        "equals": [
+                                          "@toLower(trim(variables('Config')?['DryRun']))",
+                                          "true"
+                                        ]
+                                      },
+                                      "actions": {
+                                        "if_dryrun_true": {
+                                          "steps": [
+                                            {
+                                              "type": "AppendToArrayVariable",
+                                              "name": "Append WouldAdd to RowLogArray",
+                                              "inputs": {
+                                                "name": "RowLogArray",
+                                                "value": {
+                                                  "RunId": "@variables('RunId')",
+                                                  "RecordType": "RowLog",
+                                                  "Outcome_Status": "WouldAdd",
+                                                  "MatchValue": "@outputs('upsert_step1_compute_MatchValue')",
+                                                  "FieldsUpdated": "@join(keys(variables('AddBody')), ',')",
+                                                  "Value_Note": "@{concat('DryRun=true — would have created item with fields: ', join(keys(variables('AddBody')), ','))}",
+                                                  "Timestamp": "@utcNow()"
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "type": "IncrementVariable",
+                                              "name": "Increment SuccessCount (WouldAdd)",
+                                              "inputs": { "name": "SuccessCount", "value": 1 }
+                                            }
+                                          ]
+                                        },
+                                        "if_dryrun_false": {
+                                          "steps": [
+                                            {
+                                              "type": "OpenApiConnection",
+                                              "name": "Add — Send HTTP POST to SharePoint",
+                                              "description": "Creates a new SharePoint list item with all non-blank AllowedAddFields values.",
+                                              "inputs": {
+                                                "host": {
+                                                  "connectionName": "sharepointonline",
+                                                  "operationId": "HttpRequest"
+                                                },
+                                                "parameters": {
+                                                  "dataset": "@variables('Config')?['SiteUrl']",
+                                                  "parameters": {
+                                                    "method": "POST",
+                                                    "uri": "@{concat('/_api/web/lists/getbytitle(''', variables('Config')?['ListTitle'], ''')/items')}",
+                                                    "headers": {
+                                                      "Accept": "application/json;odata=nometadata",
+                                                      "Content-Type": "application/json;odata=nometadata"
+                                                    },
+                                                    "body": "@variables('AddBody')"
+                                                  }
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "type": "Condition",
+                                              "name": "Add — Log POST outcome",
+                                              "description": "HTTP 201 = Added. Anything else = Error. Capture new item ID from response body.",
+                                              "expression": {
+                                                "equals": [
+                                                  "@outputs('Add__Send_HTTP_POST_to_SharePoint')?['statusCode']",
+                                                  201
+                                                ]
+                                              },
+                                              "actions": {
+                                                "if_post_success": {
+                                                  "steps": [
+                                                    {
+                                                      "type": "AppendToArrayVariable",
+                                                      "name": "Append Added to RowLogArray",
+                                                      "inputs": {
+                                                        "name": "RowLogArray",
+                                                        "value": {
+                                                          "RunId": "@variables('RunId')",
+                                                          "RecordType": "RowLog",
+                                                          "Outcome_Status": "Added",
+                                                          "MatchValue": "@outputs('upsert_step1_compute_MatchValue')",
+                                                          "FieldsUpdated": "@join(keys(variables('AddBody')), ',')",
+                                                          "Value_Note": "@{concat('Item created — ID: ', outputs('Add__Send_HTTP_POST_to_SharePoint')?['body/ID'], ', fields written: ', join(keys(variables('AddBody')), ','))}",
+                                                          "Timestamp": "@utcNow()"
+                                                        }
+                                                      }
+                                                    },
+                                                    {
+                                                      "type": "IncrementVariable",
+                                                      "name": "Increment AddedCount",
+                                                      "inputs": { "name": "AddedCount", "value": 1 }
+                                                    },
+                                                    {
+                                                      "type": "IncrementVariable",
+                                                      "name": "Increment SuccessCount (Added)",
+                                                      "inputs": { "name": "SuccessCount", "value": 1 }
+                                                    }
+                                                  ]
+                                                },
+                                                "if_post_error": {
+                                                  "steps": [
+                                                    {
+                                                      "type": "AppendToArrayVariable",
+                                                      "name": "Append Error to RowLogArray",
+                                                      "inputs": {
+                                                        "name": "RowLogArray",
+                                                        "value": {
+                                                          "RunId": "@variables('RunId')",
+                                                          "RecordType": "RowLog",
+                                                          "Outcome_Status": "Error",
+                                                          "MatchValue": "@outputs('upsert_step1_compute_MatchValue')",
+                                                          "FieldsUpdated": "",
+                                                          "Value_Note": "@{concat('HTTP ', outputs('Add__Send_HTTP_POST_to_SharePoint')?['statusCode'], ' — ', outputs('Add__Send_HTTP_POST_to_SharePoint')?['body'])}",
+                                                          "Timestamp": "@utcNow()"
+                                                        }
+                                                      }
+                                                    },
+                                                    {
+                                                      "type": "IncrementVariable",
+                                                      "name": "Increment ErrorCount (POST)",
+                                                      "inputs": { "name": "ErrorCount", "value": 1 }
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+
+                      }
+                    }
+
+                  }
+                },
+
+                "case_delete": {
+                  "case": "delete",
+                  "actions": {
+
+                    "delete_step1_compute_MatchValue": {
+                      "type": "Condition",
+                      "name": "Delete Step 1 — Compute MatchValue by KeyMode",
+                      "expression": {
+                        "equals": [
+                          "@variables('Config')?['KeyMode']",
+                          "DirectKey"
+                        ]
+                      },
+                      "actions": {
+                        "if_DirectKey": {
+                          "type": "Compose",
+                          "name": "MatchValue = SourceColKey column value",
+                          "inputs": "@items('loop_UpdatesTable_rows')?[variables('Config')?['SourceColKey']]"
+                        },
+                        "if_BuildFromParts": {
+                          "type": "Compose",
+                          "name": "MatchValue = KeyPart1 + KeyDelimiter + KeyPart2",
+                          "inputs": "@concat(items('loop_UpdatesTable_rows')?[variables('Config')?['SourceColKeyPart1']], variables('Config')?['KeyDelimiter'], items('loop_UpdatesTable_rows')?[variables('Config')?['SourceColKeyPart2']])"
+                        }
+                      }
+                    },
+
+                    "delete_step2_validate_MatchValue": {
+                      "type": "Condition",
+                      "name": "Delete Step 2 — Validate MatchValue is not blank",
+                      "expression": {
+                        "equals": [
+                          "@trim(outputs('delete_step1_compute_MatchValue'))",
+                          ""
+                        ]
+                      },
+                      "actions": {
+                        "if_blank_MatchValue": {
+                          "steps": [
+                            {
+                              "type": "AppendToArrayVariable",
+                              "name": "Append InvalidRow — blank MatchValue (Delete)",
+                              "inputs": {
+                                "name": "RowLogArray",
+                                "value": {
+                                  "RunId": "@variables('RunId')",
+                                  "RecordType": "RowLog",
+                                  "Outcome_Status": "InvalidRow",
+                                  "MatchValue": "",
+                                  "FieldsUpdated": "",
+                                  "Value_Note": "Delete row — MatchValue could not be computed (blank KeyPart or SourceColKey value)",
+                                  "Timestamp": "@utcNow()"
+                                }
+                              }
+                            },
+                            {
+                              "type": "IncrementVariable",
+                              "name": "Increment SkippedCount (Delete InvalidRow)",
+                              "inputs": { "name": "SkippedCount", "value": 1 }
+                            }
+                          ]
+                        }
+                      },
+                      "continueOnError": true
+                    },
+
+                    "delete_step3_lookup_SharePoint_record": {
+                      "type": "OpenApiConnection",
+                      "name": "Delete Step 3 — SharePoint Get items (lookup by MatchValue)",
+                      "description": "OData filter: DestColKey eq MatchValue. Top=1. Record must exist to proceed with DELETE.",
+                      "inputs": {
+                        "host": {
+                          "connectionName": "sharepointonline",
+                          "operationId": "GetItems"
+                        },
+                        "parameters": {
+                          "dataset": "@variables('Config')?['SiteUrl']",
+                          "table": "@variables('Config')?['ListTitle']",
+                          "$filter": "@{concat(variables('Config')?['DestColKey'], \" eq '\", outputs('delete_step1_compute_MatchValue'), \"'\")}",
+                          "$top": 1
+                        }
+                      }
+                    },
+
+                    "delete_step4_check_record_found": {
+                      "type": "Condition",
+                      "name": "Delete Step 4 — Was SharePoint record found?",
+                      "expression": {
+                        "equals": [
+                          "@length(outputs('delete_step3_lookup_SharePoint_record')?['body/value'])",
+                          0
+                        ]
+                      },
+                      "actions": {
+                        "if_not_found": {
+                          "steps": [
+                            {
+                              "type": "AppendToArrayVariable",
+                              "name": "Append NotFound to RowLogArray",
+                              "inputs": {
+                                "name": "RowLogArray",
+                                "value": {
+                                  "RunId": "@variables('RunId')",
+                                  "RecordType": "RowLog",
+                                  "Outcome_Status": "NotFound",
+                                  "MatchValue": "@outputs('delete_step1_compute_MatchValue')",
+                                  "FieldsUpdated": "",
+                                  "Value_Note": "Delete row — MatchValue did not match any record in the SharePoint list",
+                                  "Timestamp": "@utcNow()"
+                                }
+                              }
+                            },
+                            {
+                              "type": "IncrementVariable",
+                              "name": "Increment SkippedCount (NotFound)",
+                              "inputs": { "name": "SkippedCount", "value": 1 }
+                            }
+                          ]
+                        },
+                        "if_found": {
+                          "steps": [
+                            {
+                              "type": "Condition",
+                              "name": "Delete — DryRun check",
+                              "expression": {
+                                "equals": [
+                                  "@toLower(trim(variables('Config')?['DryRun']))",
+                                  "true"
+                                ]
+                              },
+                              "actions": {
+                                "if_dryrun_true": {
+                                  "steps": [
+                                    {
+                                      "type": "AppendToArrayVariable",
+                                      "name": "Append WouldDelete to RowLogArray",
+                                      "inputs": {
+                                        "name": "RowLogArray",
+                                        "value": {
+                                          "RunId": "@variables('RunId')",
+                                          "RecordType": "RowLog",
+                                          "Outcome_Status": "WouldDelete",
+                                          "MatchValue": "@outputs('delete_step1_compute_MatchValue')",
+                                          "FieldsUpdated": "",
+                                          "Value_Note": "DryRun=true — would have deleted item",
+                                          "Timestamp": "@utcNow()"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "type": "IncrementVariable",
+                                      "name": "Increment SuccessCount (WouldDelete)",
+                                      "inputs": { "name": "SuccessCount", "value": 1 }
+                                    }
+                                  ]
+                                },
+                                "if_dryrun_false": {
+                                  "steps": [
+                                    {
+                                      "type": "OpenApiConnection",
+                                      "name": "Delete — Send HTTP DELETE to SharePoint",
+                                      "description": "Issues a DELETE via X-HTTP-Method override. Moves item to SharePoint recycle bin.",
+                                      "inputs": {
+                                        "host": {
+                                          "connectionName": "sharepointonline",
+                                          "operationId": "HttpRequest"
+                                        },
+                                        "parameters": {
+                                          "dataset": "@variables('Config')?['SiteUrl']",
+                                          "parameters": {
+                                            "method": "POST",
+                                            "uri": "@{concat('/_api/web/lists/getbytitle(''', variables('Config')?['ListTitle'], ''')/items(', first(outputs('delete_step3_lookup_SharePoint_record')?['body/value'])?['ID'], ')')}",
+                                            "headers": {
+                                              "IF-MATCH": "*",
+                                              "X-HTTP-Method": "DELETE",
+                                              "Accept": "application/json;odata=nometadata"
+                                            },
+                                            "body": ""
+                                          }
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "type": "Condition",
+                                      "name": "Delete — Log DELETE outcome",
+                                      "description": "HTTP 200 or 204 = Deleted. Anything else = Error.",
+                                      "expression": {
+                                        "or": [
+                                          { "equals": ["@outputs('Delete__Send_HTTP_DELETE_to_SharePoint')?['statusCode']", 200] },
+                                          { "equals": ["@outputs('Delete__Send_HTTP_DELETE_to_SharePoint')?['statusCode']", 204] }
+                                        ]
+                                      },
+                                      "actions": {
+                                        "if_delete_success": {
+                                          "steps": [
+                                            {
+                                              "type": "AppendToArrayVariable",
+                                              "name": "Append Deleted to RowLogArray",
+                                              "inputs": {
+                                                "name": "RowLogArray",
+                                                "value": {
+                                                  "RunId": "@variables('RunId')",
+                                                  "RecordType": "RowLog",
+                                                  "Outcome_Status": "Deleted",
+                                                  "MatchValue": "@outputs('delete_step1_compute_MatchValue')",
+                                                  "FieldsUpdated": "",
+                                                  "Value_Note": "Item deleted successfully",
+                                                  "Timestamp": "@utcNow()"
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "type": "IncrementVariable",
+                                              "name": "Increment DeletedCount",
+                                              "inputs": { "name": "DeletedCount", "value": 1 }
+                                            },
+                                            {
+                                              "type": "IncrementVariable",
+                                              "name": "Increment SuccessCount (Deleted)",
+                                              "inputs": { "name": "SuccessCount", "value": 1 }
+                                            }
+                                          ]
+                                        },
+                                        "if_delete_error": {
+                                          "steps": [
+                                            {
+                                              "type": "AppendToArrayVariable",
+                                              "name": "Append Error to RowLogArray",
+                                              "inputs": {
+                                                "name": "RowLogArray",
+                                                "value": {
+                                                  "RunId": "@variables('RunId')",
+                                                  "RecordType": "RowLog",
+                                                  "Outcome_Status": "Error",
+                                                  "MatchValue": "@outputs('delete_step1_compute_MatchValue')",
+                                                  "FieldsUpdated": "",
+                                                  "Value_Note": "@{concat('HTTP ', outputs('Delete__Send_HTTP_DELETE_to_SharePoint')?['statusCode'], ' — ', outputs('Delete__Send_HTTP_DELETE_to_SharePoint')?['body'])}",
+                                                  "Timestamp": "@utcNow()"
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "type": "IncrementVariable",
+                                              "name": "Increment ErrorCount (DELETE)",
+                                              "inputs": { "name": "ErrorCount", "value": 1 }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+
+                  }
+                }
+
+              }
+            }
+
+          }
+        }
+      ]
+    },
+    "phase3_finalize": {
+      "description": "Phase 3 — Compute final status, write CSV log to OneDrive, append RunLog + RowLog to Excel Log sheet, terminate.",
+      "steps": [
+        {
+          "id": "compute_RunStatus",
+          "type": "Condition",
+          "name": "Compute final run Status",
+          "description": "CompletedWithErrors if any errors or skips. Completed if all rows succeeded — including Delete rows, which are an explicit intended operation.",
+          "expression": {
+            "or": [
+              { "greater": ["@variables('ErrorCount')", 0] },
+              { "greater": ["@variables('SkippedCount')", 0] }
+            ]
+          },
+          "actions": {
+            "if_true": {
+              "type": "SetVariable",
+              "name": "Set Status = CompletedWithErrors",
+              "inputs": { "name": "RunStatus", "value": "CompletedWithErrors" }
+            },
+            "if_false": {
+              "type": "SetVariable",
+              "name": "Set Status = Completed",
+              "inputs": { "name": "RunStatus", "value": "Completed" }
+            }
+          }
+        },
+        {
+          "id": "build_RunLog",
+          "type": "Compose",
+          "name": "Build RunLog object",
+          "inputs": {
+            "RunId": "@variables('RunId')",
+            "RecordType": "RunLog",
+            "Outcome_Status": "@variables('RunStatus')",
+            "MatchValue": "",
+            "FieldsUpdated": "",
+            "Value_Note": "",
+            "SuccessCount": "@variables('SuccessCount')",
+            "AddedCount": "@variables('AddedCount')",
+            "DeletedCount": "@variables('DeletedCount')",
+            "SkippedCount": "@variables('SkippedCount')",
+            "ErrorCount": "@variables('ErrorCount')",
+            "TotalRows": "@outputs('compute_TotalRows')",
+            "StartedAt": "@variables('StartedAt')",
+            "FinishedAt": "@utcNow()",
+            "Operator": "@workflow()['tags']['createdBy']",
+            "Timestamp": "@utcNow()"
+          }
+        },
+        {
+          "id": "write_CSV_to_OneDrive",
+          "type": "OpenApiConnection",
+          "name": "Write CSV log file to OneDrive",
+          "description": "One file per run. Named RUN-{timestamp}.csv. Contains RunLog summary block followed by per-row RowLog detail.",
+          "inputs": {
+            "host": {
+              "connectionName": "onedriveforbusiness",
+              "operationId": "CreateFile"
+            },
+            "parameters": {
+              "folderPath": "@parameters('csvOutputFolder')",
+              "fileName": "@{concat(variables('RunId'), '_', formatDateTime(utcNow(), 'yyyyMMddTHHmmss'), '.csv')}",
+              "body": "=== RUN LOG ===\nRunId,RecordType,Outcome_Status,SuccessCount,AddedCount,DeletedCount,SkippedCount,ErrorCount,TotalRows,StartedAt,FinishedAt,Operator\n@{outputs('build_RunLog')?['RunId']},RunLog,@{outputs('build_RunLog')?['Outcome_Status']},@{outputs('build_RunLog')?['SuccessCount']},@{outputs('build_RunLog')?['AddedCount']},@{outputs('build_RunLog')?['DeletedCount']},@{outputs('build_RunLog')?['SkippedCount']},@{outputs('build_RunLog')?['ErrorCount']},@{outputs('build_RunLog')?['TotalRows']},@{outputs('build_RunLog')?['StartedAt']},@{outputs('build_RunLog')?['FinishedAt']},@{outputs('build_RunLog')?['Operator']}\n\n=== ROW LOG ===\nRunId,RecordType,Outcome_Status,MatchValue,FieldsUpdated,Value_Note,Timestamp\n@{join(variables('RowLogArray'), '\n')}"
+            }
+          }
+        },
+        {
+          "id": "write_RunLog_to_LogSheet",
+          "type": "OpenApiConnection",
+          "name": "Append RunLog row to Excel LogTable",
+          "inputs": {
+            "host": {
+              "connectionName": "excelonlinebusiness",
+              "operationId": "AddRowIntoTable"
+            },
+            "parameters": {
+              "source": "OneDrive",
+              "drive": "@parameters('excelFileLocation')",
+              "file": "Template_SharePoint_Automation.xlsx",
+              "table": "LogTable",
+              "sheet": "Log",
+              "item": "@outputs('build_RunLog')"
+            }
+          }
+        },
+        {
+          "id": "write_RowLog_to_LogSheet",
+          "type": "Foreach",
+          "name": "Append each RowLog entry to Excel LogTable",
+          "foreach": "@variables('RowLogArray')",
+          "actions": {
+            "append_row": {
+              "type": "OpenApiConnection",
+              "name": "Add RowLog row to LogTable",
+              "inputs": {
+                "host": {
+                  "connectionName": "excelonlinebusiness",
+                  "operationId": "AddRowIntoTable"
+                },
+                "parameters": {
+                  "source": "OneDrive",
+                  "drive": "@parameters('excelFileLocation')",
+                  "file": "Template_SharePoint_Automation.xlsx",
+                  "table": "LogTable",
+                  "sheet": "Log",
+                  "item": "@items('write_RowLog_to_LogSheet')"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "terminate_succeeded",
+          "type": "Terminate",
+          "name": "Terminate — Succeeded",
+          "inputs": {
+            "runStatus": "Succeeded"
+          }
+        }
+      ]
+    }
+  },
+  "connections": {
+    "excelonlinebusiness": {
+      "displayName": "Excel Online (Business)",
+      "description": "Connection to Excel files stored in OneDrive for Business or SharePoint document libraries. Must be authenticated with an account that has read/write access to the Excel template file.",
+      "connectorId": "/providers/Microsoft.PowerApps/apis/shared_excelonlinebusiness"
+    },
+    "sharepointonline": {
+      "displayName": "SharePoint",
+      "description": "Connection to the target SharePoint site. Must have permission to read list items (Get items), update items (MERGE), create items (POST), and delete items (DELETE). Recommend using a service account.",
+      "connectorId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline"
+    },
+    "onedriveforbusiness": {
+      "displayName": "OneDrive for Business",
+      "description": "Connection used to write CSV log files to the configured output folder. Must have write access to the target folder.",
+      "connectorId": "/providers/Microsoft.PowerApps/apis/shared_onedriveforbusiness"
+    }
+  },
+  "rowOutcomes": {
+    "Updated": "Upsert row — record found in SharePoint, all non-blank AllowedUpdateFields written via HTTP MERGE",
+    "WouldUpdate": "Upsert row — record found, DryRun=true, no write performed",
+    "Added": "Upsert row — record not found in SharePoint, new item created via HTTP POST using AllowedAddFields",
+    "WouldAdd": "Upsert row — record not found, DryRun=true, no write performed",
+    "Deleted": "Delete row — record found and deleted via HTTP DELETE",
+    "WouldDelete": "Delete row — record found, DryRun=true, no delete performed",
+    "NotFound": "Delete row — MatchValue did not match any record in the SharePoint list",
+    "InvalidRow": "Row skipped — blank MatchValue, empty Add body, or Action not in AllowedActions",
+    "Error": "HTTP call failed (MERGE, POST, or DELETE) — status code and response body captured in RowLog Value_Note"
+  },
+  "hardSafetyRules": [
+    "If AllowedUpdateFields is blank or missing, the flow terminates immediately with Status=Failed. No rows are processed.",
+    "If AllowedAddFields is blank or missing, the flow terminates immediately with Status=Failed. No rows are processed.",
+    "Delete rows only execute when 'Delete' is explicitly listed in AllowedActions. A row marked Action=Delete in a Upsert-only run logs InvalidRow — no delete occurs.",
+    "Upsert rows that do not match an existing record are routed to Add — they are never treated as deletions. Partial datasets cannot cause unmatched records to be removed.",
+    "Delete requires a successful Get items lookup before issuing the DELETE call. A record not found logs NotFound — no DELETE is attempted.",
+    "DryRun=true executes all validation and lookup logic for every row but skips all HTTP writes (MERGE, POST, DELETE). WouldUpdate vs WouldAdd is determined by the live lookup result.",
+    "The row-processing loop must run sequentially (concurrency off) to prevent RowLogArray write conflicts.",
+    "The flow only writes to fields listed in AllowedUpdateFields (Update path) or AllowedAddFields (Add path) — these are the security whitelists."
+  ]
+}

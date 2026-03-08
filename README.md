@@ -6,6 +6,7 @@ Power Automate flow that ingests data from an Excel template and writes it to a 
 
 ```
 sharepoint-automation/
+├── Instructions_Delivery_SharePoint_Automation.md  # Operator delivery package
 ├── flow/
 │   ├── flow-definition.json     # Human-readable flow logic specification
 │   └── flow-notes.md            # Setup, build steps, and operational notes

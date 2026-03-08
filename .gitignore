@@ -1,0 +1,10 @@
+# macOS
+.DS_Store
+
+# Microsoft Office temporary lock files
+~$*.xlsx
+~$*.pptx
+~$*.docx
+
+# Claude Code local overrides
+CLAUDE.local.md
